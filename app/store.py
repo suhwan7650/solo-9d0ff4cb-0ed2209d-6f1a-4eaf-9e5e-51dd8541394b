@@ -19,11 +19,26 @@ Rules implemented here
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from threading import RLock
 from typing import Optional
 
+from .forensics import (
+    AlarmNotPublishedError,
+    EvidenceRangeTooWideError,
+    EVIDENCE_SPAN_LIMIT_MINUTES,
+    ForensicOrder,
+    LOG_CACHE_CAPACITY,
+    LogSegment,
+    choose_earliest_per_minute,
+    evidence_utc_range,
+    floor_minute,
+    iter_minutes,
+    seal_deadline,
+    segment_view,
+)
 from .timeline import (
     AlarmRecord,
     Estimate,
@@ -96,21 +111,37 @@ class DrillStore:
             self.clock = initial_clock
             self.alarms: dict[str, AlarmState] = {}
             self.samples: dict[str, SampleState] = {}
+            # Log-segment forensics: a bounded arrival cache plus the orders
+            # that pin segments beyond the cache's retention window.
+            self.log_segments: dict[str, LogSegment] = {}
+            self.log_arrival_order: deque[str] = deque()
+            self.orders: dict[str, ForensicOrder] = {}
+            self.order_seq = 0
+            self.segment_seq = 0
             self.audit: list[dict] = []
             self.tick = 0
             self._audit("drill.reset", clock_utc=format_utc(self.clock))
 
     # -- clock ------------------------------------------------------------
     def advance(self, minutes: float) -> list[dict]:
+        """Move the virtual clock; return alarms published by this tick.
+
+        The return contract is the published-alarm list (as before the
+        forensics feature).  Forensic orders sealed on the same tick are
+        available via :meth:`order_view` / :meth:`state_view`, and their ids are
+        recorded in the audit trail as ``sealed_orders``.
+        """
         with self.lock:
             self.clock = self.clock + timedelta(minutes=minutes)
             self.tick += 1
             released = self._release_due()
+            sealed = self._seal_due_orders()
             self._audit(
                 "clock.advance",
                 minutes=minutes,
                 clock_utc=format_utc(self.clock),
                 released=[r["alarm_id"] for r in released],
+                sealed_orders=[o["order_id"] for o in sealed],
             )
             return released
 
@@ -178,6 +209,213 @@ class DrillStore:
                 status=state.published_status,
             )
             return state
+
+    # -- log-segment ingestion --------------------------------------------
+    def add_log_segment(
+        self,
+        *,
+        minute: datetime,
+        payload: str,
+        segment_id: Optional[str] = None,
+    ) -> LogSegment:
+        """Accept a UTC-minute log segment (empty segments count as received).
+
+        The segment lands in the bounded arrival cache, evicting the oldest
+        unpinned segment beyond :data:`LOG_CACHE_CAPACITY`, and is offered to
+        every still-open order whose scope contains its minute.  Orders whose
+        sealing deadline has already passed never take it.
+        """
+        with self.lock:
+            self._seal_due_orders()
+            bucket = floor_minute(minute)
+            self.segment_seq += 1
+            # Include the monotone arrival sequence in the derived id: two
+            # distinct submissions of the same minute/payload (notably empty
+            # segments) must not collapse into one id.
+            sid = segment_id or stable_id(
+                "log", format_utc(bucket), str(payload), self.segment_seq
+            )
+            if sid in self.log_segments:
+                raise ValueError(f"duplicate segment_id {sid!r}")
+            segment = LogSegment(
+                segment_id=sid,
+                minute=bucket,
+                payload=payload,
+                received_at=self.clock,
+                arrival_seq=self.segment_seq,
+            )
+            self.log_segments[sid] = segment
+            self.log_arrival_order.append(sid)
+            evicted: list[str] = self._evict_log_cache()
+
+            accepted: list[str] = []
+            rejected: list[str] = []
+            for order in self.orders.values():
+                if not order.in_scope(bucket):
+                    continue
+                # In-scope segments delivered at or after the sealing instant
+                # never enter an order -- whether the order was just lazily
+                # sealed or is being sealed by this very submission.
+                if order.sealed or self.clock >= order.seal_at:
+                    rejected.append(order.order_id)
+                    order.rejected_after_deadline.append(segment)
+                    continue
+                current = order.segments.get(bucket)
+                if current is None or segment.sort_key < current.sort_key:
+                    order.segments[bucket] = segment
+                    accepted.append(order.order_id)
+            self._audit(
+                "log_segment.add",
+                segment_id=sid,
+                minute=format_utc(bucket),
+                empty=segment.is_empty,
+                accepted_by=accepted,
+                rejected_after_deadline=rejected,
+                evicted=evicted,
+            )
+            return segment
+
+    def _evict_log_cache(self) -> list[str]:
+        """Hold at most :data:`LOG_CACHE_CAPACITY` *unpinned* arrivals.
+
+        The cache is defined as the 60 most recently arrived segments that no
+        order has pinned.  A segment attached to an order is retained no matter
+        how old it is and never occupies one of the 60 slots; the order itself
+        also owns a copy, so its log survives eviction either way.
+        """
+        unpinned = [
+            sid for sid in self.log_arrival_order
+            if sid in self.log_segments and not self._segment_is_pinned(
+                self.log_segments[sid]
+            )
+        ]
+        overflow = unpinned[: max(0, len(unpinned) - LOG_CACHE_CAPACITY)]
+        for sid in overflow:
+            self.log_arrival_order.remove(sid)
+            del self.log_segments[sid]
+        return overflow
+
+    def _segment_is_pinned(self, segment: LogSegment) -> bool:
+        return any(
+            segment in order.segments.values() for order in self.orders.values()
+        )
+
+    # -- forensic orders ---------------------------------------------------
+    def open_forensic_order(
+        self, *, alarm_id: str, order_id: Optional[str] = None
+    ) -> ForensicOrder:
+        """Open an evidence order against a published alarm."""
+        with self.lock:
+            self._seal_due_orders()
+            state = self.alarms.get(alarm_id)
+            if state is None:
+                raise KeyError(alarm_id)
+            if not state.published or state.published_window is None:
+                raise AlarmNotPublishedError(
+                    f"alarm {alarm_id!r} is {state.published_status} "
+                    f"({STATUS_LABEL[state.published_status]}); only published "
+                    "alarms can open a forensic order"
+                )
+            evidence_range = evidence_utc_range(state.published_window)
+            span_minutes = (
+                evidence_range.high - evidence_range.low
+            ).total_seconds() / 60.0
+            if span_minutes > EVIDENCE_SPAN_LIMIT_MINUTES:
+                raise EvidenceRangeTooWideError(
+                    f"evidence range spans {span_minutes:g} minutes (> "
+                    f"{EVIDENCE_SPAN_LIMIT_MINUTES}); verify the alarm time first"
+                )
+            oid = order_id or f"for-{self.order_seq + 1:04d}"
+            if oid in self.orders:
+                raise ValueError(f"duplicate order_id {oid!r}")
+            self.order_seq += 1
+            order = ForensicOrder(
+                order_id=oid,
+                alarm_id=alarm_id,
+                evidence_range=evidence_range,
+                created_at=self.clock,
+                seal_at=seal_deadline(self.clock, evidence_range.high),
+                segments=choose_earliest_per_minute(
+                    list(self.log_segments.values()), evidence_range
+                ),
+            )
+            self.orders[oid] = order
+            self._audit(
+                "forensic_order.open",
+                order_id=oid,
+                alarm_id=alarm_id,
+                range_low=format_utc(evidence_range.low),
+                range_high=format_utc(evidence_range.high),
+                span_minutes=span_minutes,
+                segment_minutes=len(order.segments),
+                missing_minutes=len(order.missing_minutes()),
+                seal_at=format_utc(order.seal_at),
+            )
+            return order
+
+    def _seal_due_orders(self) -> list[dict]:
+        """Seal every open order whose five-minute grace has elapsed."""
+        sealed_views: list[dict] = []
+        for order in self.orders.values():
+            if order.sealed or self.clock < order.seal_at:
+                continue
+            order.sealed_at = self.clock
+            self._audit(
+                "forensic_order.seal",
+                order_id=order.order_id,
+                sealed_at=format_utc(self.clock),
+                segment_minutes=len(order.segments),
+                missing_minutes=len(order.missing_minutes()),
+            )
+            sealed_views.append(self._order_view(order))
+        return sealed_views
+
+    def order_view(self, order_id: str) -> Optional[dict]:
+        with self.lock:
+            order = self.orders.get(order_id)
+            if order is None:
+                return None
+            self._seal_due_orders()
+            return self._order_view(order)
+
+    def _order_view(self, order: ForensicOrder) -> dict:
+        minutes = list(
+            iter_minutes(order.evidence_range.low, order.evidence_range.high)
+        )
+        segments = [
+            segment_view(
+                order.segments[minute],
+                in_cache=order.segments[minute].segment_id in self.log_segments,
+            )
+            for minute in sorted(order.segments)
+        ]
+        missing = [format_utc(m) for m in order.missing_minutes()]
+        status = "sealed" if order.sealed else "open"
+        return {
+            "order_id": order.order_id,
+            "alarm_id": order.alarm_id,
+            "status": status,
+            "status_label": "已封存" if order.sealed else "待封存",
+            "evidence_range": {
+                "low": format_utc(order.evidence_range.low),
+                "high": format_utc(order.evidence_range.high),
+                "span_minutes": order.evidence_range.width_seconds / 60.0,
+            },
+            "created_at": format_utc(order.created_at),
+            "seal_at": format_utc(order.seal_at),
+            "sealed_at": (
+                format_utc(order.sealed_at) if order.sealed_at else None
+            ),
+            "total_minutes": len(minutes),
+            "segment_count": len(order.segments),
+            "missing_count": len(missing),
+            "missing_minutes": missing,
+            "segments": segments,
+            "rejected_after_deadline": [
+                segment_view(seg, in_cache=seg.segment_id in self.log_segments)
+                for seg in order.rejected_after_deadline
+            ],
+        }
 
     # -- decision ---------------------------------------------------------
     def _current_estimate(self, state: AlarmState):
@@ -268,6 +506,7 @@ class DrillStore:
 
     def state_view(self) -> dict:
         with self.lock:
+            self._seal_due_orders()
             return {
                 "tick": self.tick,
                 "clock": {
@@ -286,6 +525,22 @@ class DrillStore:
                     for s in sorted(
                         self.samples.values(), key=lambda x: x.sample.local_ts
                     )
+                ],
+                "log_cache": {
+                    "capacity": LOG_CACHE_CAPACITY,
+                    "size": len(self.log_segments),
+                    "segments": [
+                        segment_view(
+                            self.log_segments[sid],
+                            in_cache=True,
+                        )
+                        for sid in self.log_arrival_order
+                        if sid in self.log_segments
+                    ],
+                },
+                "forensic_orders": [
+                    self._order_view(self.orders[oid])
+                    for oid in sorted(self.orders)
                 ],
                 "audit": self.audit[-25:],
             }

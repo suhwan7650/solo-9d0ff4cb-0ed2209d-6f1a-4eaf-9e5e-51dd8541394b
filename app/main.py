@@ -24,6 +24,7 @@ from fastapi import FastAPI, HTTPException, Path
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, model_validator
 
+from .forensics import LOG_CACHE_CAPACITY
 from .store import DrillStore
 from .timeline import parse_instant, parse_utc
 
@@ -49,7 +50,15 @@ app = FastAPI(
         "Each alarm always carries its original gateway-local reading.  "
         "`utc_window` is frozen at publication (`window_final`); "
         "`review_utc_window` is what the currently known samples would say and "
-        "is informational only."
+        "is informational only.\n\n"
+        "Forensics: bypass collectors submit UTC-minute log segments "
+        "(`POST /api/log-segments`; an empty payload still counts as received); "
+        "the newest 60 arrivals feed new orders.  A dispatcher opens an order "
+        "against a *published* alarm (`POST /api/forensic-orders`); its range is "
+        "the alarm window rounded outward to whole UTC minutes plus one minute "
+        "on each side, rejected above 120 minutes.  One earliest-received "
+        "segment per minute is retained, missing minutes backfill until the "
+        "order seals five virtual minutes after max(open time, range end)."
     ),
 )
 
@@ -151,6 +160,40 @@ class AlarmCreate(BaseModel):
     )
 
 
+class LogSegmentCreate(BaseModel):
+    minute: str = Field(
+        ...,
+        description="UTC minute bucket the segment belongs to. Seconds are "
+        "truncated (the whole UTC minute is the bucket).",
+        json_schema_extra={"examples": ["2026-12-06T02:11:00Z"]},
+    )
+    payload: str = Field(
+        default="",
+        description="Log text for the minute. An empty string is an empty "
+        "segment: the minute still counts as received (not missing).",
+        json_schema_extra={"examples": ["cpu=99% fan=FAIL"]},
+    )
+    segment_id: Optional[str] = Field(
+        default=None, min_length=1, max_length=64,
+        description="Optional caller-supplied id; generated when omitted.",
+        json_schema_extra={"examples": ["seg-0211"]},
+    )
+
+
+class ForensicOrderCreate(BaseModel):
+    alarm_id: str = Field(
+        ..., min_length=1, max_length=64,
+        description="Published alarm whose UTC window anchors the evidence range.",
+        json_schema_extra={"examples": ["GW-TEMP-HIGH"]},
+    )
+    order_id: Optional[str] = Field(
+        default=None, min_length=1, max_length=64,
+        description="Optional caller-supplied id; generated as for-0001, ... "
+        "when omitted.",
+        json_schema_extra={"examples": ["CASE-001"]},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -176,6 +219,11 @@ def _parse_utc_endpoint(value: str) -> datetime:
 
 def _domain_error(exc: ValueError) -> HTTPException:
     message = str(exc)
+    # Forensic order failures carry their own HTTP status (409 for an
+    # unpublishable alarm, 422 for the over-wide evidence range).
+    status = getattr(exc, "status_code", None)
+    if status is not None:
+        return HTTPException(status_code=status, detail=message)
     if "duplicate" in message:
         return HTTPException(status_code=409, detail=message)
     return HTTPException(status_code=422, detail=message)
@@ -204,7 +252,18 @@ def get_state() -> dict:
 @app.post("/api/clock/advance", summary="Advance the virtual clock")
 def advance_clock(body: ClockAdvance) -> dict:
     released = store.advance(body.minutes)
-    return {"advanced_minutes": body.minutes, "released": released, "state": store.state_view()}
+    state = store.state_view()
+    # The store records the orders this exact tick sealed on the audit trail.
+    last_advance = next(
+        (e for e in reversed(state["audit"]) if e["event"] == "clock.advance"),
+        {},
+    )
+    return {
+        "advanced_minutes": body.minutes,
+        "released": released,
+        "sealed_orders": last_advance.get("sealed_orders", []),
+        "state": state,
+    }
 
 
 @app.post("/api/samples", summary="Submit a sync sample (may arrive late)")
@@ -243,6 +302,65 @@ def get_alarm(alarm_id: Annotated[str, Path(min_length=1)]) -> dict:
     view = store.alarm_view(alarm_id)
     if view is None:
         raise HTTPException(status_code=404, detail=f"unknown alarm {alarm_id!r}")
+    return view
+
+
+@app.post(
+    "/api/log-segments",
+    summary=f"Submit a UTC-minute log segment (cache keeps the newest "
+    f"{LOG_CACHE_CAPACITY})",
+)
+def add_log_segment(body: LogSegmentCreate) -> dict:
+    try:
+        minute = parse_utc(body.minute)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        segment = store.add_log_segment(
+            minute=minute, payload=body.payload, segment_id=body.segment_id
+        )
+    except ValueError as exc:
+        raise _domain_error(exc) from exc
+    state = store.state_view()
+    return {
+        "segment": next(
+            s for s in state["log_cache"]["segments"]
+            if s["segment_id"] == segment.segment_id
+        ),
+        "log_cache": state["log_cache"],
+        "forensic_orders": state["forensic_orders"],
+    }
+
+
+@app.post(
+    "/api/forensic-orders",
+    summary="Open an evidence order against a published alarm",
+)
+def open_forensic_order(body: ForensicOrderCreate) -> dict:
+    try:
+        order = store.open_forensic_order(
+            alarm_id=body.alarm_id, order_id=body.order_id
+        )
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=404, detail=f"unknown alarm {body.alarm_id!r}"
+        ) from exc
+    except ValueError as exc:
+        raise _domain_error(exc) from exc
+    view = store.order_view(order.order_id)
+    return {"order": view, "state": store.state_view()}
+
+
+@app.get(
+    "/api/forensic-orders/{order_id}",
+    summary="Seal status, UTC-sorted log segments and missing minutes",
+)
+def get_forensic_order(order_id: Annotated[str, Path(min_length=1)]) -> dict:
+    view = store.order_view(order_id)
+    if view is None:
+        raise HTTPException(
+            status_code=404, detail=f"unknown forensic order {order_id!r}"
+        )
     return view
 
 
